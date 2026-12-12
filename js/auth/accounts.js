@@ -1,209 +1,143 @@
-// Contas do CareLife: administrador (Londero Company) e cuidadoras.
+// Contas do CareLife: administrador (Londero Company) e cuidadoras, na API própria (/api).
 //
-// Regras do banco (aplicadas pelo SERVIDOR, declaradas na publicação):
-//   app/registry          leitura: administrador · escrita: só a conta dona do CareLife.
-//                         Cadastro completo das cuidadoras, chaves do admin, cópias de segurança.
-//   logins/<hash e-mail>  leitura: quem tem acesso · escrita: só a dona. Só é encontrado por quem
-//                         já sabe o e-mail. Status, nome e o pacote da senha temporária.
-//   access/<conta Claude> cada pessoa grava só a sua; o administrador lê: último acesso, ativação.
-//   data/users/<conta Claude>/cl-<id>   espaço PRIVADO da cuidadora (nem a dona lê):
-//                         sua senha definitiva e todos os dados, cifrados com a chave dela.
-import { passwordPack, openPack, newAdminKeys, openAdminPrivate, escrowFor, openEscrow, newDataKeyRaw, tempPassword, rand, b64, sha256 } from './crypto.js';
+// Quem decide o acesso é o SERVIDOR (functions/api): situação da conta, sessões, bloqueio por
+// tentativas e separação dos dados de cada cuidadora. A criptografia acontece aqui, no aparelho:
+//  - a senha gera uma prova (enviada) e uma chave (que nunca sai do aparelho);
+//  - a chave de dados da cuidadora fica guardada cifrada pela senha dela, e uma cópia cifrada
+//    com a chave pública do administrador (para redefinir a senha sem perder os dados);
+//  - a chave privada do administrador fica guardada cifrada pela senha dele.
+import { api } from '../data/api.js';
+import { derive, unwrap, passwordPack, newAdminKeys, escrowFor, openEscrow, newDataKeyRaw, tempPassword } from './crypto.js';
 
 export const STATUS_LABEL = { ativo: 'Ativo', pendente: 'Pendente de ativação', desativado: 'Desativado', bloqueado: 'Bloqueado' };
 export const MIN_PASS = 8;
 export const normEmail = (e) => String(e || '').trim().toLowerCase();
-const emailKey = async (e) => (await sha256('carelife:' + normEmail(e))).replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
-const newId = () => 'u' + Array.from(rand(10), (x) => (x % 36).toString(36)).join('');
-const now = () => new Date().toISOString();
+const RSA = { name: 'RSA-OAEP', hash: 'SHA-256' };
 
 export class AuthError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
-/** Plataforma de baixo nível no Claude Pages. */
-export class ClaudePlatform {
-  async init() {
-    const c = window.claude;
-    if (!c?.use) throw new AuthError('no_platform', 'Plataforma indisponível');
-    const [db, user] = await Promise.all([c.use('db'), c.use('user')]);
-    if (!db || !user) throw new AuthError('signed_out', 'Sem sessão');
-    this.db = db;
-    this.uid = await user.id();
-    try { this.owner = !!(await user.isOwner()); } catch { this.owner = false; }
-    return this;
-  }
-  async get(path) {
-    try { const s = await this.db.doc(path).get(); return s.exists ? s.data() : null; }
-    catch (e) { if (e?.code === 'permission_denied') return null; throw e; }
-  }
-  set(path, data) { return this.db.doc(path).set(JSON.parse(JSON.stringify(data))); }
-  async list(col) {
-    try { const s = await this.db.collection(col).limit(1000).get(); return s.docs.map((d) => ({ id: d.id, ...d.data() })); }
-    catch (e) { if (e?.code === 'permission_denied') return []; throw e; }
-  }
-}
-
-/** Plataforma local (apenas desenvolvimento em localhost). */
-export class LocalPlatform {
-  async init() { this.owner = true; this.uid = 'dev-user'; return this; }
-  _all() { try { return JSON.parse(localStorage.getItem('carelife-dev-docs') || '{}'); } catch { return {}; } }
-  async get(path) { return this._all()[path] || null; }
-  async set(path, data) { const a = this._all(); a[path] = JSON.parse(JSON.stringify(data)); localStorage.setItem('carelife-dev-docs', JSON.stringify(a)); }
-  async list(col) { return Object.entries(this._all()).filter(([k]) => k.startsWith(col + '/') && k.split('/').length === col.split('/').length + 1).map(([k, v]) => ({ id: k.split('/').pop(), ...v })); }
-}
-
 export class Accounts {
-  constructor(platform) { this.p = platform; this.reg = null; }
+  constructor() { this.status = null; }
 
-  get isOwner() { return !!this.p.owner; }
-  ownPath(acc) { return `data/users/${this.p.uid}/cl-${acc}`; }
-  vaultRoot(acc) { return this.ownPath(acc); }
+  async loadStatus() { this.status = await api.get('/status'); return this.status; }
+  async hasAdmin() { return !!(this.status || (await this.loadStatus())).configured; }
+  get contact() { return this.status?.contact || ''; }
 
-  async hasAdmin() { return !!(await this.p.get('logins/_admin')); }
+  /** Prova da senha para o pacote em uso desta conta (pede o sal ao servidor). */
+  async _prove(email, password) {
+    const { salt, iter } = await api.post('/prelogin', { email: normEmail(email) });
+    return derive(password, salt, iter);
+  }
+
+  async _login(email, password, as, keep) {
+    api.setToken('');
+    const d = await this._prove(email, password);
+    const r = await api.post('/login', { email: normEmail(email), proof: d.proof, as, keep: !!keep });
+    let key;
+    try { key = await unwrap(d.kek, r.wrapped); } catch { throw new AuthError('wrong_password', 'E-mail ou senha incorretos.'); }
+    api.setToken(r.token);
+    return { r, key, proof: d.proof };
+  }
 
   // ---------------- administrador ----------------
-  async setupAdmin({ name, email, password }) {
-    if (!this.isOwner) throw new AuthError('not_owner', 'Somente a conta dona do CareLife pode criar o administrador.');
-    if (await this.hasAdmin()) throw new AuthError('exists', 'O administrador já foi configurado.');
+  async setupAdmin({ code, name, email, contact, password }) {
     if (password.length < 10) throw new AuthError('weak', 'A senha do administrador precisa ter pelo menos 10 caracteres.');
     const keys = await newAdminKeys(password);
-    this.reg = { v: 1, admin: { name, email: normEmail(email), keys, createdAt: now() }, users: {} };
-    await this.p.set('app/registry', this.reg);
-    await this.p.set('logins/_admin', { email: normEmail(email), at: now() });
+    await api.post('/setup', { code, name, email: normEmail(email), contact, pack: keys.pack, publicKey: keys.publicKey });
+    this.status = null;
   }
 
   async adminLogin(email, password) {
-    if (!this.isOwner) throw new AuthError('not_owner', 'Esta conta não tem permissão de administrador.');
-    const reg = await this.p.get('app/registry');
-    if (!reg?.admin) throw new AuthError('no_admin', 'O administrador ainda não foi configurado.');
-    if (normEmail(email) !== reg.admin.email) throw new AuthError('not_found', 'Não encontramos um administrador com esse e-mail.');
-    const priv = await openAdminPrivate(password, reg.admin.keys.pack);
-    if (!priv) throw new AuthError('wrong_password', 'A senha está incorreta. Tente novamente.');
-    this.reg = reg;
-    return { role: 'admin', name: reg.admin.name, email: reg.admin.email, privateKey: priv };
+    const { r, key } = await this._login(email, password, 'admin', false);
+    const privateKey = await crypto.subtle.importKey('pkcs8', key, RSA, false, ['decrypt']);
+    this.publicKey = r.publicKey;
+    return { role: 'admin', name: r.user.name, email: r.user.email, privateKey, token: r.token };
   }
 
-  async loadRegistry() { this.reg = await this.p.get('app/registry'); return this.reg; }
-
-  /** Lista para o painel, com situação calculada e último acesso. */
+  /** Lista para o painel, com situação calculada pelo servidor e último acesso. */
   async listUsers() {
-    await this.loadRegistry();
-    const acc = {};
-    for (const d of await this.p.list('access')) for (const [id, v] of Object.entries(d.accs || {})) {
-      if (!acc[id] || (v.lastAccess || '') > (acc[id].lastAccess || '')) acc[id] = v;
-    }
-    return Object.entries(this.reg?.users || {}).map(([id, u]) => {
-      const a = acc[id] || {};
-      const activated = a.activatedFor === u.resetNonce;
-      const status = u.status === 'bloqueado' || u.status === 'desativado' ? u.status : activated ? 'ativo' : 'pendente';
-      return { id, ...u, status, adminStatus: u.status, lastAccess: a.lastAccess || '' };
-    }).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-  }
-
-  async _saveUser(id, u) {
-    this.reg = { ...this.reg, users: { ...this.reg.users, [id]: u } };
-    await this.p.set('app/registry', this.reg);
-    await this.p.set(`logins/${u.emailKey}`, { acc: id, name: u.name, status: u.status, nonce: u.resetNonce, pack: u.tempPack || null });
+    const { users } = await api.get('/admin/users');
+    this.users = new Map(users.map((u) => [u.id, u]));
+    return users.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   }
 
   async createUser(admin, { name, email, phone }) {
-    await this.loadRegistry();
     const em = normEmail(email);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) throw new AuthError('email', 'Confira o e-mail: ele parece incompleto.');
-    if (Object.values(this.reg.users).some((u) => u.email === em) || this.reg.admin.email === em) throw new AuthError('dup', 'Já existe um acesso com esse e-mail.');
-    const id = newId();
     const temp = tempPassword();
     const dataKey = newDataKeyRaw();
-    const u = {
-      name: String(name).trim(), email: em, emailKey: await emailKey(em), phone: phone || '', status: 'ativo', role: 'cuidadora',
-      createdAt: now(), updatedAt: now(), createdBy: admin.email,
-      resetNonce: b64(rand(9)), tempPack: await passwordPack(temp, dataKey),
-      escrow: await escrowFor(this.reg.admin.keys.publicKey, dataKey),
-    };
-    await this._saveUser(id, u);
-    return { id, temp };
+    const r = await api.post('/admin/users', {
+      name: String(name).trim(), email: em, phone: phone || '',
+      tempPack: await passwordPack(temp, dataKey),
+      escrow: await escrowFor(this.publicKey, dataKey),
+    });
+    return { id: r.id, temp };
   }
 
-  async updateUser(id, fields) {
-    await this.loadRegistry();
-    const u = this.reg.users[id];
-    if (!u) throw new AuthError('not_found', 'Usuária não encontrada.');
-    const next = { ...u, ...fields, updatedAt: now() };
-    if (fields.email && normEmail(fields.email) !== u.email) {
-      next.email = normEmail(fields.email);
-      if (Object.entries(this.reg.users).some(([k, x]) => k !== id && x.email === next.email)) throw new AuthError('dup', 'Já existe um acesso com esse e-mail.');
-      next.emailKey = await emailKey(next.email);
-      await this.p.set(`logins/${u.emailKey}`, { moved: true, status: 'desativado' }); // e-mail antigo deixa de entrar
-    }
-    await this._saveUser(id, next);
-  }
+  async updateUser(id, fields) { await api.patch('/admin/users/' + encodeURIComponent(id), fields); }
 
   /** Nova senha temporária. O administrador nunca vê a senha da cuidadora; os dados dela são mantidos. */
   async resetPassword(admin, id) {
-    await this.loadRegistry();
-    const u = this.reg.users[id];
+    const u = this.users?.get(id) || (await this.listUsers(), this.users.get(id));
+    if (!u) throw new AuthError('not_found', 'Usuária não encontrada.');
     const dataKey = await openEscrow(admin.privateKey, u.escrow);
     const temp = tempPassword();
-    await this._saveUser(id, { ...u, resetNonce: b64(rand(9)), tempPack: await passwordPack(temp, dataKey), updatedAt: now() });
+    await api.post(`/admin/users/${encodeURIComponent(id)}/reset`, { tempPack: await passwordPack(temp, dataKey) });
     return temp;
   }
 
   // ---------------- cuidadora ----------------
-  async login(email, password) {
-    const em = normEmail(email);
-    const adm = await this.p.get('logins/_admin');
-    const l = await this.p.get(`logins/${await emailKey(em)}`);
-    if (!l || l.moved) {
-      if (adm?.email === em) throw new AuthError('is_admin', 'Este e-mail é do administrador. Use "Entrar como administrador".');
-      throw new AuthError('not_found', 'Não encontramos uma conta com esse e-mail.');
-    }
-    if (l.status === 'bloqueado') throw new AuthError('blocked', 'Seu acesso está bloqueado. Fale com a Londero Company.');
-    if (l.status === 'desativado') throw new AuthError('disabled', 'Seu acesso está desativado. Fale com a Londero Company.');
-    const own = await this.p.get(this.ownPath(l.acc));
-    const usingOwn = own?.pack && own.changedFor === l.nonce;
-    const key = await openPack(password, usingOwn ? own.pack : l.pack);
-    if (!key) throw new AuthError('wrong_password', 'A senha está incorreta. Tente novamente.');
-    const session = { role: 'cuidadora', id: l.acc, name: l.name, email: em, dataKey: key, mustChange: !usingOwn, nonce: l.nonce };
-    await this._touch(session, false);
-    return session;
+  async login(email, password, keep = false) {
+    const { r, key, proof } = await this._login(email, password, 'cuidadora', keep);
+    return {
+      role: 'cuidadora', id: r.user.id, name: r.user.name, email: r.user.email, dataKey: key, mustChange: r.mustChange,
+      nonce: r.user.nonce, token: r.token, expires: r.expires, keep: !!keep,
+      proof: r.mustChange ? proof : undefined, // prova da senha temporária, usada só para criar a senha definitiva
+    };
   }
 
-  async _touch(session, activated) {
-    const path = `access/${this.p.uid}`;
-    let cur = null;
-    try { cur = await this.p.get(path); } catch {}
-    const prev = cur?.accs?.[session.id] || {};
-    const accs = { ...(cur?.accs || {}), [session.id]: { ...prev, lastAccess: now(), ...(activated ? { activatedFor: session.nonce, activatedAt: now() } : {}) } };
-    try { await this.p.set(path, { accs }); } catch (e) { console.warn('registro de acesso', e); }
-  }
-
-  async changePassword(session, newPassword) {
+  /** Troca a senha: prova a senha em uso e envia o novo pacote (a chave de dados continua a mesma). */
+  async changePassword(session, newPassword, currentPassword) {
     if (newPassword.length < MIN_PASS) throw new AuthError('weak', `A senha precisa ter pelo menos ${MIN_PASS} caracteres.`);
-    const own = (await this.p.get(this.ownPath(session.id))) || {};
-    await this.p.set(this.ownPath(session.id), { ...own, pack: await passwordPack(newPassword, session.dataKey), changedFor: session.nonce, changedAt: now() });
+    const proof = currentPassword ? (await this._prove(session.email, currentPassword)).proof : session.proof;
+    if (!proof) throw new AuthError('wrong_password', 'Informe a senha atual.');
+    await api.post('/password', { proof, pack: await passwordPack(newPassword, session.dataKey) });
     session.mustChange = false;
-    await this._touch(session, true);
+    session.proof = undefined;
   }
 
-  /** Sessão lembrada continua válida? (não bloqueada, sem nova senha liberada pelo admin) */
+  /** Sessão lembrada continua válida? Devolve '' se sim, ou a mensagem para a tela de login. */
   async checkSession(session) {
-    const l = await this.p.get(`logins/${await emailKey(session.email)}`);
-    if (!l || l.moved || l.acc !== session.id) return 'Sua sessão terminou. Entre novamente.';
-    if (l.status === 'bloqueado') return 'Seu acesso está bloqueado. Fale com a Londero Company.';
-    if (l.status === 'desativado') return 'Seu acesso está desativado. Fale com a Londero Company.';
-    if (l.nonce !== session.nonce) return 'Sua senha foi redefinida. Entre com a senha nova.';
-    const own = await this.p.get(this.ownPath(session.id));
-    if (own?.changedFor !== l.nonce) return 'Entre novamente para concluir o primeiro acesso.';
-    session.name = l.name || session.name;
-    await this._touch(session, false);
-    return '';
+    api.setToken(session.token);
+    try {
+      const { user } = await api.get('/me');
+      if (user.id !== session.id || user.role !== 'cuidadora') return 'Sua sessão terminou. Entre novamente.';
+      if (user.mustChange) return 'Entre novamente para concluir o primeiro acesso.';
+      session.name = user.name || session.name;
+      return '';
+    } catch (e) {
+      if (e.status === 401) { api.setToken(''); return e.message; }
+      throw e;
+    }
   }
 
-  /** Confere a senha atual (desbloquear a tela, trocar senha). */
-  async verify(session, password) {
-    const own = await this.p.get(this.ownPath(session.id));
-    if (!own?.pack) return false;
-    return !!(await openPack(password, own.pack));
+  /** Confere a senha atual e devolve a chave de dados (bytes), ou null se a senha estiver errada. */
+  async unlock(session, password) {
+    const d = await this._prove(session.email, password);
+    try {
+      const r = await api.post('/unlock', { proof: d.proof });
+      return await unwrap(d.kek, r.wrapped);
+    } catch (e) {
+      if (e.code === 'wrong_password') return null;
+      throw e;
+    }
+  }
+
+  logout() {
+    const t = api.token;
+    api.setToken('');
+    if (t) fetch('/api/logout', { method: 'POST', headers: { authorization: 'Bearer ' + t } }).catch(() => {});
   }
 }

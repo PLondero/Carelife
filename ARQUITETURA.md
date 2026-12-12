@@ -18,8 +18,7 @@ js/
          util.js      datas locais, idade, escape, ids
          reminders.js lembretes em primeiro plano (tela, som, Notification API)
   data/  store.js     REPOSITÓRIO: cache, escrita, auditoria, versões, backup, exclusão
-         adapter-claude.js  persistência no Claude Pages (db + user + assets + downloads)
-         adapter-local.js   só para desenvolvimento em localhost
+         adapter-server.js  persistência na API própria (Cloudflare Pages Functions + D1)
   domain/ schedule.js recorrência, agenda do dia, status (pendente/atrasado/feito/não feito)
           records.js  sinais vitais, campos do relatório, resumo automático
           pdf.js      geração de PDF
@@ -37,11 +36,22 @@ put(col, id, data) · merge(col, id, partial) · remove(col, id)
 upload(blob) -> {id, url} · deleteFile(id) · fileUrl(id) · saveFile(name, data)
 ```
 
-Migrar para uma VPS = escrever `adapter-rest.js` (API própria + PostgreSQL, por exemplo) com o mesmo contrato e trocar a escolha em `app.js > pickAdapter()`. Telas e regras não mudam.
+Hospedagem atual: **Cloudflare Pages**. O adaptador `adapter-server.js` fala com a API em `functions/api/[[path]].js` (Pages Functions), que guarda tudo no banco **D1**:
 
-## Dados (fase 1 — Claude Pages)
+| Tabela | Conteúdo |
+|---|---|
+| users | administrador e cuidadoras: e-mail, situação, pacotes de senha (sal + verificador + chave cifrada), cópia cifrada da chave de dados para o administrador |
+| sessions | hash do token de cada sessão, validade e o `nonce` da senha (senha redefinida = sessão inválida) |
+| docs | documentos de cada cuidadora (`uid`, coleção, id), já cifrados; só `date` fica aberto, para buscas por período; `seq` permite sincronização incremental |
+| files / chunks | anexos cifrados, em pedaços de 1 MB |
 
-Tudo fica em `data/users/<id da conta>/lists/<coleção>/<doc>`: área privada da conta autenticada, inacessível até ao dono da página.
+Sincronização: `/api/sync?after=<seq>` devolve só o que mudou (inclui exclusões). O app consulta a cada 20 s com a tela aberta, ao voltar para a aba e logo após cada gravação.
+
+Migrar para outra hospedagem = reimplementar a mesma API (as rotas estão todas no arquivo acima). Telas e regras não mudam.
+
+## Dados
+
+Cada coleção abaixo é separada por cuidadora no servidor (`docs.uid`); o conteúdo é cifrado no aparelho.
 
 | Coleção | Documento | Conteúdo |
 |---|---|---|
@@ -64,56 +74,9 @@ Agrupar administrações e sinais vitais por dia mantém o banco longe do limite
 
 ## Segurança e LGPD
 
-- Login obrigatório (conta Claude, HTTPS). Sem login, o app não abre.
+- Login obrigatório (e-mail e senha criados pelo administrador, HTTPS). Sem login, a API não entrega nada.
 - Área privada por usuário; outra cuidadora convidada tem sua própria área.
 - Trilha de auditoria mensal; histórico de versões dos relatórios (últimas 30).
 - Portabilidade: exportação JSON por paciente e backup completo; restauração de backup.
 - Eliminação: exclusão definitiva em cascata (registros + arquivos), com confirmação digitando o nome.
 - Nenhuma credencial no código. Nenhum dado de paciente em URL. Valores exibidos sempre escapados.
-
-## Limitações conhecidas da hospedagem atual (Claude Pages)
-
-- Service worker e Notification API são bloqueados na moldura protegida: os lembretes funcionam com o CareLife aberto (aviso na tela + som). Push com o app fechado exige hospedagem própria (fase 2; `sw.js` já está pronto).
-- "Adicionar à tela inicial" cria um atalho para a página; o modo standalone completo depende da hospedagem própria.
-- Ligações `tel:` e geolocalização podem ser recusadas pela moldura: a tela de emergência mostra o número em destaque e copia endereço + dados para envio.
-- Anexos: o armazenamento de arquivos exige acesso de Editor (ou Contribuidor, conforme declarado) no artefato.
-
-## Fase 2 (VPS) — caminho sugerido
-
-1. API REST (Node/Fastify ou similar) + PostgreSQL, autenticação própria (e-mail + senha com hash forte, 2FA opcional).
-2. Tabelas espelhando as coleções acima, com `owner_id` e tabela `patient_access(patient_id, user_id, role)` para compartilhamento e familiares.
-3. `adapter-rest.js` implementando o contrato; migração via arquivo de backup do CareLife (`format: 1`).
-4. Ativar `sw.js` + Web Push para notificações com o app fechado.
-
-## Registro de progresso
-
-- Estrutura: shell responsivo, navegação inferior/lateral, identidade visual e ícones, autenticação via conta, onboarding com aviso LGPD.
-- Pacientes: cadastro completo, idade automática, médicos (principal), contatos (acionar primeiro), cuidados especiais com prioridade, arquivar, exportar, excluir.
-- Rotina e medicamentos: recorrência diária/semanal/intervalo/única, vários horários, administrado/não administrado com motivo obrigatório, horário real, responsável, status visual, lembretes.
-- Relatórios: campos do dia, sinais vitais, relato livre, preenchimento a partir dos registros, resumo automático fiel, versões, PDF, cópia, PDF do período.
-- Emergência: botão sempre visível, dados críticos, contatos por prioridade, 192/193/190 com confirmação, localização/endereço para compartilhar.
-- Agenda e consultas, anexos (fotos/PDF), histórico com filtros por categoria e período, backup/restauração, auditoria.
-- Testado em localhost (adaptador de desenvolvimento, dados fictícios removidos depois): cadastro, medicamento com 2 horários, status atrasado, não administrado com motivo, sinal vital, resumo, versões, PDF, emergência, rotina semanal com validação, contato, compromisso, exclusão em cascata; telas em 375px e desktop.
-
-## Versão 1.1 — Login administrado, cofre cifrado e Financeiro (12/12/2026)
-
-### Controle de acesso (verificado no servidor)
-Regras do banco declaradas na publicação (aplicadas pela plataforma, não pela tela):
-
-| Caminho | Leitura | Escrita | Conteúdo |
-|---|---|---|---|
-| `app/registry` | administrador | só a conta dona | cadastro das cuidadoras, chave pública do admin, cópias de segurança das chaves |
-| `logins/<hash do e-mail>` | quem foi convidado | só a conta dona | status, nome, pacote da senha temporária |
-| `access/<conta>` | administrador | a própria pessoa | último acesso e ativação |
-| `data/users/<conta>/cl-<cuidadora>/…` | só a própria conta | só a própria conta | senha definitiva e todos os dados, cifrados |
-
-- Não há cadastro público. Só a conta dona do CareLife grava acessos; o painel exige essa conta **e** a senha do administrador.
-- Senhas: PBKDF2-SHA256 (310 mil iterações); só um verificador é guardado. Nenhuma senha em texto puro, nenhuma senha fixa no código.
-- Cada cuidadora tem uma chave AES-256 própria. Documentos e arquivos são cifrados antes de sair do aparelho; só o campo `date` fica visível (para busca por período).
-- O administrador guarda uma cópia da chave de cada cuidadora cifrada com sua chave RSA (que só abre com a senha do admin). Assim, "Nova senha temporária" não apaga dados e o admin nunca vê a senha da cuidadora.
-- Limite honesto: o bloqueio impede a entrada pelo CareLife; para cortar de vez o acesso à página, remova também o convite no botão Compartilhar.
-- "Esqueci minha senha": o Claude Pages não envia e-mails; a cuidadora pede uma senha temporária ao administrador. Recuperação por e-mail fica para a fase 2 (VPS).
-- Sessão: só nesta aba (12 h) ou "Manter conectada" (30 dias). Sem "Manter conectada", sai após 30 min sem uso.
-
-### Financeiro
-Coleções `billing` (1 por paciente), `charges`, `payments`, `expenses`; valores em centavos. Status da cobrança calculado pelos pagamentos. Correções guardam a versão anterior e o motivo em `changes`; exclusão é lógica (`deleted`) e continua no histórico. Cobranças só são criadas com confirmação e com bloqueio de período sobreposto.

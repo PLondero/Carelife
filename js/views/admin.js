@@ -1,5 +1,5 @@
-// Painel administrativo (Londero Company). Só abre para a conta dona do CareLife + senha do
-// administrador; o banco recusa gravações de qualquer outra conta (regra no servidor).
+// Painel administrativo (Londero Company). Só abre com o e-mail e a senha do administrador;
+// o servidor recusa as ações administrativas de qualquer outra conta.
 import { esc, fmtDateTime, fmtDate } from '../core/util.js';
 import { icon, brand } from '../ui/icons.js';
 import { openForm, confirmBox, toast, sheet, copyText, friendlyError } from '../ui/kit.js';
@@ -45,11 +45,11 @@ export function adminPanel(accounts, admin, { onLogout }) {
         <ul class="plain">
           <li>Cada cuidadora entra com o próprio e-mail e senha. Na primeira vez, ela usa a senha temporária e cria uma senha só dela.</li>
           <li>Os dados de cada cuidadora ficam no espaço privado da conta dela e são cifrados com a chave dela. Nem o administrador lê pacientes ou registros.</li>
-          <li>Somente esta conta grava o cadastro de acessos: o banco de dados recusa qualquer outra.</li>
+          <li>Somente o administrador cria, edita e bloqueia acessos: o servidor recusa qualquer outra conta.</li>
+          <li>Depois de 5 senhas erradas seguidas, a conta fica travada por 15 minutos.</li>
           <li>"Nova senha temporária" não apaga nada: a cuidadora entra com a nova senha e continua com os mesmos registros.</li>
-          <li>Para abrir o CareLife, a cuidadora também precisa ser convidada no botão <b>Compartilhar</b> desta página, com acesso de quem pode interagir. Para cortar o acesso de vez, além de bloquear aqui, remova o convite.</li>
-        </ul>
-        <claude-share></claude-share></section>`;
+          <li>Bloquear ou desativar encerra na hora as sessões abertas da cuidadora, em todos os aparelhos.</li>
+        </ul></section>`;
     const qi = $('#adm-q');
     qi.addEventListener('input', () => { q = qi.value; const pos = qi.selectionStart; draw(); const n = $('#adm-q'); n.focus(); n.setSelectionRange(pos, pos); });
   }
@@ -117,13 +117,13 @@ export function adminPanel(accounts, admin, { onLogout }) {
   }
 
   function showTemp(name, email, temp, isNew) {
-    const msg = `Olá, ${name.split(' ')[0]}! ${isNew ? 'Seu acesso ao CareLife foi criado.' : 'Sua senha do CareLife foi redefinida.'}\nE-mail: ${email}\nSenha temporária: ${temp}\nAo entrar, o CareLife vai pedir para você criar uma senha nova.`;
+    const msg = `Olá, ${name.split(' ')[0]}! ${isNew ? 'Seu acesso ao CareLife foi criado.' : 'Sua senha do CareLife foi redefinida.'}\nEndereço: ${location.origin}\nE-mail: ${email}\nSenha temporária: ${temp}\nAo entrar, o CareLife vai pedir para você criar uma senha nova.`;
     const sh = sheet({
       title: isNew ? 'Acesso criado' : 'Nova senha temporária',
       body: `<p>Entregue a senha temporária para <b>${esc(name)}</b> por um canal seguro (pessoalmente ou mensagem direta).</p>
         <p class="temp-pass" aria-label="Senha temporária">${esc(temp)}</p>
         <p class="note">${icon('alert')} Esta senha aparece só agora. Ela não fica guardada: se perder, gere outra.</p>
-        <p class="muted small">Lembre-se de convidar ${esc(email)} no botão Compartilhar da página, se ainda não convidou.</p>`,
+        <p class="muted small">Envie também o endereço do CareLife: ${esc(location.origin)}</p>`,
       foot: `<button class="btn ghost" data-k="copy">${icon('copy')} Copiar mensagem</button><button class="btn primary" data-close>Pronto</button>`,
     });
     sh.el.querySelector('[data-k="copy"]').addEventListener('click', () => copyText(msg));

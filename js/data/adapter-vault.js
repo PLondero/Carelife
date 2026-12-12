@@ -102,6 +102,6 @@ export class EncryptedAdapter {
 
   saveFile(name, data) { return this.base.saveFile(name, data); }
 
-  close() { for (const u of this.urls.values()) URL.revokeObjectURL(u); this.urls.clear(); this.cache.clear(); this.key = null; }
+  close() { for (const u of this.urls.values()) URL.revokeObjectURL(u); this.urls.clear(); this.cache.clear(); this.key = null; this.base.close?.(); }
 }
 

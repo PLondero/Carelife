@@ -49,7 +49,7 @@ export function renderProfile() {
       <div><h3>Android (Chrome)</h3><ol><li>Abra o CareLife no Chrome.</li><li>Toque no menu ⋮.</li><li>Escolha "Adicionar à tela inicial" ou "Instalar app".</li></ol></div>
       <div><h3>Computador</h3><ol><li>No Chrome ou Edge, use o ícone de instalar na barra de endereço, ou</li><li>adicione aos favoritos para acesso rápido.</li></ol></div>
     </div>
-    <p class="hint">O atalho abre o CareLife diretamente. O navegador precisa estar conectado à conta Claude pela qual você recebeu o convite.</p></section>
+    <p class="hint">O atalho abre o CareLife diretamente. Entre com o e-mail e a senha que você recebeu da Londero Company.</p></section>
   <section class="card"><h2>${icon('history')} Trilha de auditoria</h2>
     ${audit.length ? `<ul class="audit">${audit.map((e) => `<li><time>${esc(fmtDateTime(e.at))}</time><span>${esc(e.action)} ${esc(ACTION_LABEL[e.entity] || e.entity)}${e.summary ? `: ${esc(e.summary)}` : ''}${e.patientId && pats[e.patientId] ? ` · ${esc(pats[e.patientId])}` : ''}</span></li>`).join('')}</ul>` : '<p class="muted">Nenhuma alteração registrada ainda.</p>'}</section>
   <footer class="about">${logoMark(28)}<div><strong>CareLife</strong> <span>versão ${APP_VERSION}</span><small>Powered by Londero Company</small></div></footer>`;

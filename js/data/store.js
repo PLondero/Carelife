@@ -1,5 +1,5 @@
 // Camada de dados (repositório). A interface só conversa com esta classe;
-// a infraestrutura (Claude Pages hoje, VPS amanhã) fica atrás do adaptador.
+// a infraestrutura (Cloudflare hoje) fica atrás do adaptador.
 
 import { uid, ymd, addDays } from '../core/util.js';
 

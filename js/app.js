@@ -1,11 +1,12 @@
 // Ponto de entrada: login controlado pelo administrador, cofre cifrado, shell e rotas.
 import { ctx, on, runAction, hasAction } from './core/ctx.js';
 import { esc } from './core/util.js';
-import { Store, COLLECTIONS } from './data/store.js';
-import { ClaudeAdapter } from './data/adapter-claude.js';
+import { Store } from './data/store.js';
+import { ServerAdapter } from './data/adapter-server.js';
 import { EncryptedAdapter } from './data/adapter-vault.js';
-import { Accounts, ClaudePlatform, LocalPlatform } from './auth/accounts.js';
-import { importDataKey, cryptoAvailable, openPack } from './auth/crypto.js';
+import { api } from './data/api.js';
+import { Accounts } from './auth/accounts.js';
+import { importDataKey, cryptoAvailable } from './auth/crypto.js';
 import { gate, loginScreen, firstAccessScreen, adminSetupScreen, adminLoginScreen, rememberSession, recallSession, forgetSession } from './views/auth.js';
 import { adminPanel } from './views/admin.js';
 import { icon, brand } from './ui/icons.js';
@@ -139,14 +140,6 @@ function bindEvents() {
   }, 60000);
 }
 
-const IS_LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-
-/** Espera a plataforma injetar window.claude (pode demorar alguns instantes). */
-async function waitPlatform(ms = 8000) {
-  const t0 = Date.now();
-  while (!window.claude && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
-}
-
 let accounts = null;
 
 function consentScreen(store) {
@@ -171,30 +164,17 @@ async function boot(notice = '') {
   gate(`<p class="lead">Abrindo o CareLife…</p><div class="spinner" aria-hidden="true"></div>`);
   bindEvents();
   if (!cryptoAvailable()) { gate('<p class="lead">Este navegador é antigo demais para proteger os dados com segurança.</p><p>Atualize o navegador (Chrome, Safari, Edge ou Firefox) e abra o CareLife de novo.</p>'); return; }
-  let platform;
-  try {
-    if (IS_LOCAL && !window.claude) platform = await new LocalPlatform().init();
-    else { await waitPlatform(); platform = await new ClaudePlatform().init(); }
-  } catch (e) {
-    console.warn(e);
-    gate(`<p class="lead">Para proteger os dados dos pacientes, o CareLife só abre para pessoas convidadas.</p>
-      <p class="muted">Abra o link do convite neste navegador, conectada à conta Claude que recebeu o convite. Se o problema continuar, fale com a Londero Company.</p>
-      <button class="btn primary lg block" id="retry">Tentar novamente</button>`);
-    $('#retry').addEventListener('click', () => boot());
-    return;
-  }
-  if (IS_LOCAL && !window.claude) document.body.dataset.env = 'dev';
-  accounts = new Accounts(platform);
+  accounts = new Accounts();
+  api.onSignedOut((e) => { if (ctx.session) logout(e.message); });
 
   try {
     if (!(await accounts.hasAdmin())) {
-      if (!accounts.isOwner) { gate('<p class="lead">O CareLife ainda está sendo configurado.</p><p class="muted">Fale com a Londero Company para receber seu acesso.</p>'); return; }
       await adminSetupScreen(accounts);
       toast('Administrador criado. Entre para cadastrar as cuidadoras.', 'ok', 5000);
       return enterAdmin();
     }
 
-    let session = recallSession(platform.uid);
+    let session = recallSession();
     if (session) {
       const msg = await accounts.checkSession(session);
       if (msg) { forgetSession(); session = null; notice = msg; }
@@ -208,8 +188,8 @@ async function boot(notice = '') {
       await firstAccessScreen(accounts, session);
       toast('Senha criada. Seja bem-vinda!', 'ok', 4000);
     }
-    await rememberSession(session, platform.uid);
-    await startApp(session, platform);
+    await rememberSession(session);
+    await startApp(session);
   } catch (e) {
     console.error(e);
     gate(`<p class="lead">Não foi possível abrir o CareLife.</p><p class="muted">${esc(friendlyError(e))}</p><button class="btn primary lg block" id="retry">Tentar novamente</button>`);
@@ -217,27 +197,18 @@ async function boot(notice = '') {
   }
 }
 
-/** Área administrativa: exige ser a conta dona (verificado no banco) + senha do administrador. */
+/** Área administrativa: e-mail e senha do administrador (o servidor confere o papel da conta). */
 async function enterAdmin() {
-  if (!accounts.isOwner) {
-    gate('<p class="lead">Área restrita</p><p>Esta conta não tem permissão de administrador.</p><button class="btn primary lg block" id="back">Voltar</button>');
-    await new Promise((r) => $('#back').addEventListener('click', r));
-    return false;
-  }
   const admin = await adminLoginScreen(accounts);
   if (!admin) return false;
   ctx.session = { role: 'admin', keep: false };
-  adminPanel(accounts, admin, { onLogout: () => { admin.privateKey = null; ctx.session = null; location.hash = ''; boot(); } });
+  adminPanel(accounts, admin, { onLogout: async () => { admin.privateKey = null; ctx.session = null; await accounts.logout(); location.hash = ''; boot(); } });
   return true;
 }
 
-async function startApp(session, platform) {
+async function startApp(session) {
   gate(`<p class="lead">Abrindo seus registros com segurança…</p><div class="spinner" aria-hidden="true"></div>`);
-  let base;
-  if (IS_LOCAL && !window.claude) {
-    const { LocalDevAdapter } = await import('./data/adapter-local.js');
-    base = new LocalDevAdapter(session.id);
-  } else base = new ClaudeAdapter(accounts.vaultRoot(session.id), session.id);
+  const base = new ServerAdapter(session.id);
   const adapter = new EncryptedAdapter(base, await importDataKey(session.dataKey));
   session.dataKey = null; // a chave fica só dentro do cofre, não exportável
   const store = new Store(adapter);
@@ -255,26 +226,10 @@ async function startApp(session, platform) {
   ctx.rerender();
   lastActive = Date.now();
   startReminders();
-  if (!IS_LOCAL || window.claude) offerLegacy(platform, store).catch((e) => console.warn('migração', e));
-}
-
-/** Dados da versão 1.0 (antes do login com senha) ficavam sem cifra: oferece trazê-los para o cofre. */
-async function offerLegacy(platform, store) {
-  const legacy = new ClaudeAdapter(`data/users/${platform.uid}/lists`, platform.uid);
-  legacy.db = platform.db;
-  const pats = await legacy.all('patients');
-  if (!pats.length) return;
-  if (!(await confirmBox(`Encontramos ${pats.length} paciente(s) registrados na versão anterior do CareLife neste acesso. Trazer esses registros para a sua conta protegida?`, { title: 'Registros anteriores', ok: 'Trazer registros', detail: 'Eles passam a ser cifrados com a sua senha e a cópia antiga é apagada.' }))) return;
-  let n = 0;
-  for (const col of Object.keys(COLLECTIONS)) {
-    if (col === 'settings') continue;
-    for (const d of await legacy.all(col)) { await store.a.put(col, d.id, d); await legacy.remove(col, d.id); n++; }
-  }
-  await store.audit('migrou', 'backup', '', '', `${n} registros da versão anterior`);
-  toast(`${n} registros trazidos para a sua conta.`, 'ok', 5000);
 }
 
 function logout(notice = '') {
+  if (ctx.session) accounts?.logout();
   ctx.store?.close();
   ctx.store = null;
   ctx.session = null;
@@ -300,11 +255,10 @@ on('pass-change', () => {
     ],
     saveLabel: 'Trocar senha',
     onSave: async (v) => {
-      if (!(await accounts.verify(s, v.cur))) throw new Error('A senha atual está incorreta.');
       if (v.p1 !== v.p2) throw new Error('As duas senhas novas estão diferentes.');
-      const own = await accounts.p.get(accounts.ownPath(s.id));
-      const key = await openPack(v.cur, own.pack);
-      await accounts.changePassword({ ...s, dataKey: key }, v.p1);
+      const key = await accounts.unlock(s, v.cur);
+      if (!key) throw new Error('A senha atual está incorreta.');
+      await accounts.changePassword({ ...s, dataKey: key }, v.p1, v.cur);
       toast('Senha trocada.', 'ok');
     },
   });

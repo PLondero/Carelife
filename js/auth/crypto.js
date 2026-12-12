@@ -22,13 +22,20 @@ export function cryptoAvailable() {
   try { return !!(crypto && crypto.subtle && crypto.getRandomValues); } catch { return false; }
 }
 
-/** Deriva verificador + chave de cifragem a partir da senha. */
+/**
+ * Deriva da senha: a prova (enviada ao servidor no login), o verificador (SHA-256 da prova,
+ * guardado no servidor) e a chave de cifragem (nunca sai do aparelho).
+ */
 export async function derive(password, saltB64, iter = ITER) {
   const base = await C.importKey('raw', te.encode(password.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
   const bits = new Uint8Array(await C.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(saltB64), iterations: iter }, base, 512));
   const kek = await C.importKey('raw', bits.slice(32), 'AES-GCM', false, ['encrypt', 'decrypt']);
-  return { verifier: b64(await C.digest('SHA-256', bits.slice(0, 32))), kek };
+  const proof = bits.slice(0, 32);
+  return { proof: b64(proof), verifier: b64(await C.digest('SHA-256', proof)), kek };
 }
+
+/** Abre a chave guardada (wrapped) com a chave derivada da senha. */
+export const unwrap = (kek, wrapped) => aesDecrypt(kek, wrapped);
 
 /** Comparação em tempo constante. */
 export const sameStr = (a, b) => {

@@ -62,9 +62,7 @@ export function loginScreen(accounts, { notice = '' } = {}) {
       if (!email && !password) return fail('Preencha seu e-mail e sua senha.');
       if (!email) return fail('Você esqueceu de preencher seu e-mail.');
       if (!password) return fail('Você esqueceu de preencher sua senha.');
-      const s = await accounts.login(email, password);
-      s.keep = f.elements.keep.checked;
-      resolve(s);
+      resolve(await accounts.login(email, password, f.elements.keep.checked));
     });
     $('#forgot').addEventListener('click', () => forgotScreen(accounts).then(() => loginScreen(accounts).then(resolve)));
     $('#as-admin').addEventListener('click', () => resolve({ role: 'admin-request' }));
@@ -72,7 +70,7 @@ export function loginScreen(accounts, { notice = '' } = {}) {
 }
 
 async function forgotScreen(accounts) {
-  const adm = await accounts.p.get('logins/_admin');
+  const adm = { contact: accounts.contact };
   return new Promise((resolve) => {
     gate(`<p class="lead">Esqueceu sua senha?</p>
       <p>Sem problema. Por segurança, só a <b>Londero Company</b> pode liberar uma nova senha para você.</p>
@@ -105,12 +103,13 @@ export function firstAccessScreen(accounts, session) {
   });
 }
 
-/** Configuração inicial: só aparece para a conta dona do CareLife, uma única vez. */
+/** Configuração inicial: aparece uma única vez, enquanto não existe administrador. Exige o SETUP_CODE. */
 export function adminSetupScreen(accounts) {
   return new Promise((resolve) => {
     gate(`<p class="lead">Configuração inicial do administrador</p>
-      <p class="muted">Este passo aparece uma única vez, só para a conta dona do CareLife. O administrador cria e controla os acessos das cuidadoras. A senha não fica guardada em lugar nenhum: se for esquecida, o acesso administrativo não pode ser recuperado.</p>
+      <p class="muted">Este passo aparece uma única vez. Ele pede o código de configuração (SETUP_CODE) cadastrado no Cloudflare, para que só a dona do CareLife consiga criar o administrador. O administrador cria e controla os acessos das cuidadoras. A senha não fica guardada em lugar nenhum: se for esquecida, o acesso administrativo não pode ser recuperado.</p>
       <form class="form" id="setup" novalidate>
+        <label class="field"><span>Código de configuração</span><input name="code" type="password" autocomplete="off" required></label>
         <label class="field"><span>Nome</span><input name="name" value="Londero Company" required></label>
         <label class="field"><span>E-mail do administrador</span><input name="email" type="email" autocomplete="username" required></label>
         <label class="field"><span>Contato para as cuidadoras (telefone ou e-mail)</span><input name="contact" placeholder="Aparece em &quot;Esqueci minha senha&quot;"></label>
@@ -121,10 +120,10 @@ export function adminSetupScreen(accounts) {
       </form>`);
     formFlow('setup', async (f, fail) => {
       const v = (k) => f.elements[k].value.trim();
+      if (!v('code')) return fail('Informe o código de configuração.');
       if (!v('name') || !v('email')) return fail('Preencha nome e e-mail.');
       if (f.elements.p1.value !== f.elements.p2.value) return fail('As duas senhas estão diferentes.');
-      await accounts.setupAdmin({ name: v('name'), email: v('email'), password: f.elements.p1.value });
-      if (v('contact')) await accounts.p.set('logins/_admin', { ...(await accounts.p.get('logins/_admin')), contact: v('contact') });
+      await accounts.setupAdmin({ code: v('code'), name: v('name'), email: v('email'), contact: v('contact'), password: f.elements.p1.value });
       resolve();
     });
   });
@@ -151,20 +150,21 @@ export function adminLoginScreen(accounts) {
 }
 
 // ---------- sessão lembrada ----------
-// Guarda a chave da sessão: só nesta aba (padrão) ou neste aparelho por 30 dias ("Manter conectada").
-export async function rememberSession(s, uid) {
-  const data = JSON.stringify({ id: s.id, name: s.name, email: s.email, nonce: s.nonce, key: b64(s.dataKey), uid, exp: Date.now() + (s.keep ? 30 * 864e5 : 12 * 36e5) });
+// Guarda a sessão: só nesta aba (padrão) ou neste aparelho por 30 dias ("Manter conectada").
+// O servidor confere a sessão a cada pedido e a encerra se o acesso for bloqueado ou a senha redefinida.
+export async function rememberSession(s) {
+  const data = JSON.stringify({ id: s.id, name: s.name, email: s.email, nonce: s.nonce, key: b64(s.dataKey), token: s.token, exp: s.expires || Date.now() + (s.keep ? 30 * 864e5 : 12 * 36e5) });
   try { sessionStorage.setItem(SKEY, data); if (s.keep) localStorage.setItem(SKEY, data); else localStorage.removeItem(SKEY); } catch {}
 }
 
-export function recallSession(uid) {
+export function recallSession() {
   let raw = null;
   try { raw = sessionStorage.getItem(SKEY) || localStorage.getItem(SKEY); } catch {}
   if (!raw) return null;
   try {
     const d = JSON.parse(raw);
-    if (d.exp < Date.now() || d.uid !== uid) { forgetSession(); return null; }
-    return { role: 'cuidadora', id: d.id, name: d.name, email: d.email, nonce: d.nonce, dataKey: unb64(d.key), mustChange: false, keep: !!localStorage.getItem(SKEY) };
+    if (d.exp < Date.now() || !d.token) { forgetSession(); return null; }
+    return { role: 'cuidadora', id: d.id, name: d.name, email: d.email, nonce: d.nonce, dataKey: unb64(d.key), token: d.token, expires: d.exp, mustChange: false, keep: !!localStorage.getItem(SKEY) };
   } catch { forgetSession(); return null; }
 }
 
