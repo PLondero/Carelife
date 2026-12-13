@@ -36,7 +36,7 @@ put(col, id, data) · merge(col, id, partial) · remove(col, id)
 upload(blob) -> {id, url} · deleteFile(id) · fileUrl(id) · saveFile(name, data)
 ```
 
-Hospedagem atual: **Cloudflare Pages**. O adaptador `adapter-server.js` fala com a API em `functions/api/[[path]].js` (Pages Functions), que guarda tudo no banco **D1**:
+Hospedagem atual: **Cloudflare Workers** com arquivos estáticos (`public/`). O adaptador `adapter-server.js` fala com a API em `functions/api/[[path]].js` (chamada por `src/worker.js`), que guarda tudo no banco **D1**:
 
 | Tabela | Conteúdo |
 |---|---|
